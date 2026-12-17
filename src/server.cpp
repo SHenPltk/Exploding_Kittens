@@ -44,6 +44,8 @@ struct Client {
   std::mutex writeMutex;
   std::atomic<bool> connected{true};
   bool isHost = false;
+  bool isBot = false;
+  bool hiddenAI = false;
   std::uint64_t authGeneration = 0;
 };
 
@@ -54,6 +56,8 @@ std::uint64_t sequence = 0;
 std::uint64_t roundNumber = 0;
 bool nextFastMode = false;
 bool nextFreeAttackMode = false;
+int nextAIPlayers = 0;
+int nextHiddenAIPlayers = 0;
 std::vector<std::shared_ptr<Client>> administrators;
 std::unique_ptr<ek::AdminAuth> adminAuth;
 std::atomic<int> pendingHandshakes{0};
@@ -61,6 +65,7 @@ std::mutex authRateMutex;
 struct AuthRate { int failures = 0; std::chrono::steady_clock::time_point reset; };
 std::map<std::uint32_t, AuthRate> authFailures;
 AuthRate globalAuthFailures;
+void runBotsLocked();
 
 void closeSocket(Socket socket) {
 #ifdef _WIN32
@@ -71,6 +76,7 @@ void closeSocket(Socket socket) {
 }
 
 bool sendLine(const std::shared_ptr<Client>& client, const std::string& line) {
+  if (client->isBot) return true;
   std::lock_guard<std::mutex> lock(client->writeMutex);
   const std::string payload = line + "\n";
   std::size_t sent = 0;
@@ -135,7 +141,7 @@ std::string normalizeName(std::string name) {
 
 int hostPlayerLocked() {
   for (const auto& client : clients) {
-    if (client->connected && client->isHost) return client->player;
+    if (client->connected && !client->isBot && client->isHost) return client->player;
   }
   return -1;
 }
@@ -144,7 +150,7 @@ void ensureHostLocked() {
   if (hostPlayerLocked() >= 0) return;
   for (const auto& client : clients) client->isHost = false;
   for (const auto& client : clients) {
-    if (client->connected) { client->isHost = true; break; }
+    if (client->connected && !client->isBot) { client->isHost = true; break; }
   }
 }
 
@@ -188,9 +194,16 @@ int connectedCountLocked() {
       [](const auto& client) { return client->connected.load(); }));
 }
 
+int connectedHumanCountLocked() {
+  return static_cast<int>(std::count_if(clients.begin(), clients.end(),
+      [](const auto& client) { return client->connected.load() && !client->isBot; }));
+}
+
 void sendOptionsLocked(const std::shared_ptr<Client>& client) {
-  sendLine(client, std::string("OPTIONS\t") + (nextFastMode ? "1" : "0") + "\t" +
-                       (nextFreeAttackMode ? "1" : "0"));
+  std::string options = std::string("OPTIONS\t") + (nextFastMode ? "1" : "0") + "\t" +
+                        (nextFreeAttackMode ? "1" : "0");
+  if (nextAIPlayers > 0) options += "\t" + std::to_string(nextAIPlayers);
+  sendLine(client, options);
 }
 
 void sendRosterLocked() {
@@ -198,10 +211,11 @@ void sendRosterLocked() {
   std::ostringstream roster;
   roster << "ROSTER";
   for (const auto& client : clients) {
-    if (client->connected) roster << '\t' << client->player << '\t' << sanitize(client->name);
+    if (client->connected && !client->isBot)
+      roster << '\t' << client->player << '\t' << sanitize(client->name);
   }
   for (const auto& client : clients) {
-    if (client->connected) {
+    if (client->connected && !client->isBot) {
       sendLine(client, roster.str());
       sendLine(client, "SESSION\t" + std::to_string(hostPlayerLocked()) + "\t" +
                            std::to_string(connectedCountLocked()));
@@ -221,7 +235,7 @@ void sendSnapshotLocked() {
   }
   ++sequence;
   for (const auto& client : clients) {
-    if (!client->connected) continue;
+    if (!client->connected || client->isBot) continue;
     std::ostringstream state;
     state << "STATE\t" << sequence << '\t' << ek::phaseName(game->phase()) << '\t'
           << game->activePlayer() << '\t' << game->turnsRemaining() << '\t'
@@ -278,11 +292,11 @@ void sendResultLocked(const ek::ActionResult& result) {
   const std::string event = "EVENT\t" + std::string(result.ok ? "OK\t" : "ERROR\t") +
                             sanitize(result.message);
   for (const auto& client : clients) {
-    if (client->connected) sendLine(client, event);
+    if (client->connected && !client->isBot) sendLine(client, event);
   }
   if (result.privatePlayer >= 0) {
     for (const auto& client : clients) {
-      if (client->player != result.privatePlayer || !client->connected) continue;
+      if (client->player != result.privatePlayer || !client->connected || client->isBot) continue;
       std::ostringstream privateMessage;
       privateMessage << "PRIVATE\tSEE_FUTURE";
       for (const auto& card : result.privateCards) privateMessage << '\t' << cardToken(card);
@@ -301,7 +315,7 @@ void removeClientLocked(const std::shared_ptr<Client>& client, bool kicked) {
       const auto index = static_cast<std::size_t>(position - clients.begin());
       for (std::size_t offset = 1; offset < clients.size(); ++offset) {
         const auto& successor = clients[(index + offset) % clients.size()];
-        if (successor->connected) { successor->isHost = true; break; }
+        if (successor->connected && !successor->isBot) { successor->isHost = true; break; }
       }
     }
   }
@@ -317,7 +331,120 @@ void removeClientLocked(const std::shared_ptr<Client>& client, bool kicked) {
   }
   ensureHostLocked();
   shutdownSocket(client->socket);
+  runBotsLocked();
   sendSnapshotLocked();
+}
+
+void runBotsLocked() {
+  if (!game) return;
+  for (int step = 0; step < 160; ++step) {
+    if (game->phase() == ek::Phase::GameOver || game->phase() == ek::Phase::Lobby) return;
+    int actor = -1;
+    if (game->phase() == ek::Phase::Turn) actor = game->activePlayer();
+    else if (game->phase() == ek::Phase::Favor) actor = game->pendingTarget();
+    else if (game->phase() == ek::Phase::Kitten) actor = game->kittenPlayer();
+    else if (game->phase() == ek::Phase::Response) {
+      for (const auto& candidate : clients) {
+        if (!candidate->isBot || !candidate->connected || candidate->player == game->responseLeader())
+          continue;
+        const auto& hand = game->hand(candidate->player);
+        const auto nope = std::find_if(hand.begin(), hand.end(),
+            [](const ek::Card& card) { return card.type == ek::CardType::Nope; });
+        const bool protectsSelf = game->pendingTarget() == candidate->player;
+        ek::ActionResult result;
+        if (nope != hand.end() && protectsSelf)
+          result = game->respondNope(candidate->player, nope->id);
+        else
+          result = game->respondPass(candidate->player);
+        if (result.ok) sendResultLocked(result);
+        if (game->phase() != ek::Phase::Response) break;
+      }
+      if (game->phase() == ek::Phase::Response) return;
+      continue;
+    }
+    auto bot = std::find_if(clients.begin(), clients.end(), [actor](const auto& item) {
+      return item->isBot && item->connected && item->player == actor;
+    });
+    if (actor < 0 || bot == clients.end()) return;
+    const auto& hand = game->hand(actor);
+    ek::ActionResult result;
+    if (game->phase() == ek::Phase::Kitten) {
+      const bool hasDefuse = std::any_of(hand.begin(), hand.end(),
+          [](const ek::Card& card) { return card.type == ek::CardType::Defuse; });
+      result = hasDefuse ? game->chooseDefusePosition(actor, (*bot)->hiddenAI ? 0 : 1)
+                         : game->declineDefuse(actor);
+    } else if (game->phase() == ek::Phase::Favor) {
+      if (hand.empty()) return;
+      const auto discard = std::min_element(hand.begin(), hand.end(), [](const auto& a, const auto& b) {
+        const auto value = [](ek::CardType type) {
+          if (type == ek::CardType::Defuse) return 9;
+          if (type == ek::CardType::Nope) return 8;
+          if (type == ek::CardType::Attack) return 7;
+          if (type == ek::CardType::Skip || type == ek::CardType::SeeFuture) return 5;
+          return 1;
+        };
+        return value(a.type) < value(b.type);
+      });
+      result = game->chooseFavor(actor, discard->id);
+    } else {
+      const int target = [&]() {
+        for (const auto& player : game->players())
+          if (player.alive && player.id != actor) return player.id;
+        return -1;
+      }();
+      const auto findCard = [&hand](ek::CardType type) {
+        return std::find_if(hand.begin(), hand.end(),
+            [type](const ek::Card& card) { return card.type == type; });
+      };
+      const auto attack = findCard(ek::CardType::Attack);
+      const auto skip = findCard(ek::CardType::Skip);
+      const auto seeFuture = findCard(ek::CardType::SeeFuture);
+      const auto favor = findCard(ek::CardType::Favor);
+      const auto shuffle = findCard(ek::CardType::Shuffle);
+      const auto nope = findCard(ek::CardType::Nope);
+      const auto kitty = std::find_if(game->drawPile().rbegin(), game->drawPile().rend(),
+          [](const ek::Card& card) { return card.type == ek::CardType::ExplodingKitten; });
+      if ((*bot)->hiddenAI && kitty != game->drawPile().rend()) {
+        const int topIndex = static_cast<int>(kitty.base() - game->drawPile().begin() - 1);
+        if (topIndex == static_cast<int>(game->drawPile().size()) - 1 &&
+            game->adminMoveSafeCardToTop()) {
+          // Keep the special AI's own draw probability favorable using server-only deck state.
+        }
+      }
+      if (attack != hand.end()) {
+        result = game->playCard(actor, attack->id,
+            game->freeAttackMode() ? target : -1);
+      } else if (skip != hand.end() && game->turnsRemaining() > 1) {
+        result = game->playCard(actor, skip->id);
+      } else if (favor != hand.end() && target >= 0) {
+        result = game->playCard(actor, favor->id, target);
+      } else if (seeFuture != hand.end()) {
+        result = game->playCard(actor, seeFuture->id);
+      } else if (shuffle != hand.end() && (*bot)->hiddenAI) {
+        result = game->adminShuffleForSafeDraw(actor);
+        if (result.ok) {
+          result = game->playCard(actor, shuffle->id);
+        }
+      } else {
+        std::map<ek::CardType, std::vector<int>> cats;
+        for (const auto& card : hand) if (ek::isCat(card.type)) cats[card.type].push_back(card.id);
+        auto pair = std::find_if(cats.begin(), cats.end(), [](const auto& item) {
+          return item.second.size() >= 2;
+        });
+        if (pair != cats.end() && target >= 0) {
+          result = game->playCombo(actor, {pair->second[0], pair->second[1]}, target);
+        } else if (nope != hand.end()) {
+          // A Nope is kept for a future response unless the bot has no other safe play.
+          result = game->draw(actor);
+        } else {
+          if ((*bot)->hiddenAI && game->drawCount() > 0) game->adminMoveSafeCardToTop();
+          result = game->draw(actor);
+        }
+      }
+    }
+    sendResultLocked(result);
+    if (!result.ok) return;
+  }
 }
 
 void processCommand(const std::shared_ptr<Client>& client, const std::vector<std::string>& parts) {
@@ -345,18 +472,25 @@ void processCommand(const std::shared_ptr<Client>& client, const std::vector<std
     }
     return;
   }
-  if (parts[0] == "SET_FAST" || parts[0] == "SET_FREE_ATTACK") {
+  if (parts[0] == "SET_FAST" || parts[0] == "SET_FREE_ATTACK" || parts[0] == "SET_AI") {
     if (client->player != hostPlayerLocked()) {
       sendLine(client, "EVENT\tERROR\tONLY_HOST_CAN_SET_OPTIONS");
     } else if (game && game->phase() != ek::Phase::GameOver) {
       sendLine(client, "EVENT\tERROR\tOPTIONS_LOCKED_DURING_GAME");
-    } else if (parts.size() != 2 || (parts[1] != "0" && parts[1] != "1")) {
+    } else if (parts.size() != 2 ||
+               (parts[0] == "SET_AI"
+                    ? (parts[1] != "0" && parts[1] != "1" && parts[1] != "2" && parts[1] != "3")
+                    : (parts[1] != "0" && parts[1] != "1"))) {
       sendLine(client, "EVENT\tERROR\tINVALID_COMMAND_ARGUMENT");
     } else if (parts[0] == "SET_FAST" && parts[1] == "1" && connectedCountLocked() > 3) {
       sendLine(client, "EVENT\tERROR\tFAST_MODE_REQUIRES_2_OR_3_PLAYERS");
+    } else if (parts[0] == "SET_AI" &&
+               connectedHumanCountLocked() + nextHiddenAIPlayers + parseInteger(parts[1]) > 5) {
+      sendLine(client, "EVENT\tERROR\tPLAYER_COUNT_MUST_BE_2_TO_5");
     } else {
       if (parts[0] == "SET_FAST") nextFastMode = parts[1] == "1";
-      else nextFreeAttackMode = parts[1] == "1";
+      else if (parts[0] == "SET_FREE_ATTACK") nextFreeAttackMode = parts[1] == "1";
+      else nextAIPlayers = parseInteger(parts[1]);
       sendSnapshotLocked();
     }
     return;
@@ -369,18 +503,31 @@ void processCommand(const std::shared_ptr<Client>& client, const std::vector<std
       sendLine(client, "EVENT\tERROR\tGAME_NOT_OVER");
     } else if (!restart && game) {
       sendLine(client, "EVENT\tERROR\tGAME_ALREADY_STARTED");
-    } else if (connectedCountLocked() < 2 || connectedCountLocked() > 5) {
+    } else if (connectedHumanCountLocked() + nextAIPlayers + nextHiddenAIPlayers < 2 ||
+               connectedHumanCountLocked() + nextAIPlayers + nextHiddenAIPlayers > 5) {
       sendLine(client, "EVENT\tERROR\tPLAYER_COUNT_MUST_BE_2_TO_5");
-    } else if (nextFastMode && connectedCountLocked() > 3) {
+    } else if (nextFastMode && connectedHumanCountLocked() + nextAIPlayers + nextHiddenAIPlayers > 3) {
       sendLine(client, "EVENT\tERROR\tFAST_MODE_REQUIRES_2_OR_3_PLAYERS");
     } else {
       std::vector<std::shared_ptr<Client>> participants;
       std::vector<std::string> names;
       for (const auto& item : clients) {
-        if (item->connected) {
+        if (item->connected && !item->isBot) {
           participants.push_back(item);
           names.push_back(item->name);
         }
+      }
+      const int botCount = nextAIPlayers + nextHiddenAIPlayers;
+      for (int i = 0; i < botCount; ++i) {
+        const auto suffix = std::to_string(i + 1);
+        names.push_back("AI " + suffix);
+        auto bot = std::make_shared<Client>();
+        bot->isBot = true;
+        bot->hiddenAI = i >= nextAIPlayers;
+        bot->name = names.back();
+        bot->player = static_cast<int>(names.size() - 1);
+        bot->isHost = false;
+        participants.push_back(bot);
       }
       std::random_device entropy;
       auto nextGame = std::make_unique<ek::Game>(std::move(names), entropy());
@@ -394,9 +541,10 @@ void processCommand(const std::shared_ptr<Client>& client, const std::vector<std
       ++roundNumber;
       for (std::size_t i = 0; i < clients.size(); ++i) {
         clients[i]->player = static_cast<int>(i);
-        sendLine(clients[i], "WELCOME\t" + std::to_string(i));
+        if (!clients[i]->isBot) sendLine(clients[i], "WELCOME\t" + std::to_string(i));
       }
       sendResultLocked(result);
+      runBotsLocked();
       sendSnapshotLocked();
     }
     return;
@@ -450,6 +598,7 @@ void processCommand(const std::shared_ptr<Client>& client, const std::vector<std
     result = ek::ActionResult{false, "INVALID_COMMAND_ARGUMENT", -1, {}};
   }
   sendResultLocked(result);
+  runBotsLocked();
   sendSnapshotLocked();
 }
 
@@ -534,6 +683,22 @@ void processAdminCommand(const std::shared_ptr<Client>& admin, const std::vector
       sendAdminStateLocked(admin);
       return;
     }
+    if (parts[0] == "ADMIN_AI" && parts.size() == 2) {
+      if (game && game->phase() != ek::Phase::GameOver) {
+        error("OPTIONS_LOCKED_DURING_GAME"); return;
+      }
+      if (parts[1] != "0" && parts[1] != "1" && parts[1] != "2" && parts[1] != "3") {
+        error("INVALID_COMMAND_ARGUMENT"); return;
+      }
+      const int count = parseInteger(parts[1]);
+      int humans = 0;
+      for (const auto& item : clients) if (item->connected && !item->isBot) ++humans;
+      if (humans + nextAIPlayers + count > 5) { error("PLAYER_COUNT_MUST_BE_2_TO_5"); return; }
+      nextHiddenAIPlayers = count;
+      sendLine(admin, "ADMIN_OK\tHIDDEN_AI_SET");
+      sendSnapshotLocked();
+      return;
+    }
     if (parts[0] == "ADMIN_PASSWORD" && parts.size() == 2) {
       std::string message;
       if (!adminAuth->changePassword(parts[1], admin->authGeneration, message)) { error(message); return; }
@@ -553,7 +718,7 @@ void processAdminCommand(const std::shared_ptr<Client>& admin, const std::vector
         error("INVALID_PLAYER"); return;
       }
       const auto target = onlinePlayerLocked(player);
-      if (!target) { error("PLAYER_OFFLINE"); return; }
+      if (!target || target->isBot) { error("PLAYER_OFFLINE"); return; }
       for (const auto& item : clients) item->isHost = item == target;
       sendLine(admin, "ADMIN_OK\tHOST_CHANGED");
       sendSnapshotLocked();
@@ -578,7 +743,8 @@ void processAdminCommand(const std::shared_ptr<Client>& admin, const std::vector
       return;
     }
     if (parts[0] == "ADMIN_STATE" || parts[0] == "ADMIN_HOST" || parts[0] == "ADMIN_ADD" ||
-        parts[0] == "ADMIN_BOMB" || parts[0] == "ADMIN_PASSWORD") error("INVALID_COMMAND_ARGUMENT");
+        parts[0] == "ADMIN_BOMB" || parts[0] == "ADMIN_PASSWORD" || parts[0] == "ADMIN_AI")
+      error("INVALID_COMMAND_ARGUMENT");
     else error("UNKNOWN_COMMAND");
   } catch (const std::exception&) {
     error("INVALID_COMMAND_ARGUMENT");
@@ -642,7 +808,7 @@ void connectionThread(const std::shared_ptr<Client>& client, std::uint32_t addre
   }
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    if (game || clients.size() >= 5) {
+    if (game || clients.size() + nextAIPlayers + nextHiddenAIPlayers >= 5) {
       sendLine(client, "EVENT\tERROR\tLOBBY_CLOSED"); closeSocket(client->socket); return;
     }
     const bool duplicate = std::any_of(clients.begin(), clients.end(),

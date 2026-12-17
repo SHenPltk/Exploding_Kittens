@@ -1357,6 +1357,16 @@ void testNormalKittenAttackDebt() {
   uniqueCardIds(*game);
 }
 
+void testHiddenAiCanRigSafeDraws() {
+  auto game = findGame([](const Game&) { return true; });
+  CHECK(game->adminMoveSafeCardToTop());
+  CHECK(game->drawPile().back().type != CardType::ExplodingKitten);
+  const auto shuffle = game->adminShuffleForSafeDraw(0);
+  CHECK(shuffle.ok);
+  CHECK(game->drawPile().back().type != CardType::ExplodingKitten);
+  uniqueCardIds(*game);
+}
+
 int main() {
   testSetup();
   testFastSetup();
@@ -1383,5 +1393,6 @@ int main() {
   testAdminBombAttackDebt();
   testAdminBombForfeit();
   testNormalKittenAttackDebt();
+  testHiddenAiCanRigSafeDraws();
   std::cout << "game tests passed\n";
 }

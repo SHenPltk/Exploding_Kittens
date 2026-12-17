@@ -11,6 +11,7 @@ The C++ host listens on TCP port 8765 by default. Messages are UTF-8, one line e
 | `RESTART` | The online host starts a fresh game after GAME_OVER with the remaining 2–5 online players. |
 | `SET_FAST 0\|1` | Host-only next-game option, accepted in the lobby or after GAME_OVER; enabling is limited to at most 3 connected players (START still requires at least 2). |
 | `SET_FREE_ATTACK 0\|1` | Host-only next-game option in lobby/GAME_OVER. |
+| `SET_AI count` | Host-only regular AI count for the next game (0–3), subject to the five-seat limit. |
 | `KICK player_id` | Host removes a different online player; active players forfeit. |
 | `PLAY card [target]` | Play one hand card. Favor and Free Attack require another living target. |
 | `COMBO a b target` | Two of a kind. |
@@ -29,7 +30,7 @@ The C++ host listens on TCP port 8765 by default. Messages are UTF-8, one line e
 - `STATE sequence phase active_player turns_remaining draw_count discard_count winner pending_type pending_actor pending_target nope_count response_leader`
 - `ROUND round_number` (monotonically increases for every fresh game; card ids may be reused across rounds)
 - `SESSION host_player_id connected_count` (current online host and number eligible for restart)
-- `OPTIONS fast_enabled free_attack_enabled` (two `0`/`1` next-game flags, broadcast in lobby and snapshots)
+- `OPTIONS fast_enabled free_attack_enabled [regular_ai_count]` (the hidden-AI setting is never included)
 - `MODE fast_enabled free_attack_enabled` (immutable current-game flags)
 - `ONLINE player_id ...` (connected game participants eligible for host removal)
 - `REQUESTED TYPE` (RESPONSE COMBO3 only; original requested title remains public throughout Nope chains)
@@ -66,6 +67,10 @@ KICK requires the actual nominated online host (not necessarily player 0); self/
 
 PROMPT rather than active_player identifies who must Defuse. Clients auto-open required Defuse/Favor dialogs once per outstanding prompt, close stale dialogs when state changes, and do not require a Resolve button. Clicking Nope picks one private Nope id automatically.
 
+## AI players
+
+Regular AI seats use the same player protocol and public snapshots as human players. They choose actions from their own hand and public game information. Hidden AI seats are added only with authenticated `ADMIN_AI count`; they use the same public name format as regular AI seats. A hidden AI uses server-only opponent hands and deck order to choose actions, searches shuffle seeds for a safe top card, and can move a known safe card to the top before drawing. This mode intentionally alters randomness and is a host-controlled game variant.
+
 ## Authenticated administrator protocol
 
 First line on a separate TCP connection: `ADMIN password` (tab-separated). This connection never joins the player roster. It receives `ADMIN_OK AUTHENTICATED` or `ADMIN_ERROR AUTH_FAILED`; incorrect auth closes the connection. All commands and responses remain tab-separated lines.
@@ -76,9 +81,10 @@ First line on a separate TCP connection: `ADMIN password` (tab-separated). This 
 | `ADMIN_HOST player_id` | Nominate a connected player as host; broadcast normal SESSION update. |
 | `ADMIN_ADD player_id TYPE` | Create a new unique hand card for a living player in an active game. Kitten requires TURN and triggers immediately. |
 | `ADMIN_BOMB player_id` | TURN only: finish exactly one current turn, then create and trigger a Kitten for the selected living player. |
+| `ADMIN_AI count` | Set the number of hidden AI seats for the next game (0–3), subject to the five-seat limit. Only this authenticated channel can set it. |
 | `ADMIN_PASSWORD new_password` | Persist a new 8–128-byte UTF-8 password with no tab/CR/LF/NUL. |
 
-Mutation ACKs are ADMIN_OK HOST_CHANGED / CARD_ADDED / KITTEN_INJECTED / PASSWORD_CHANGED. Failures use ADMIN_ERROR code; no private data accompanies failed auth. ADMIN_STATE replies:
+Mutation ACKs are ADMIN_OK HOST_CHANGED / CARD_ADDED / KITTEN_INJECTED / HIDDEN_AI_SET / PASSWORD_CHANGED. Failures use ADMIN_ERROR code; no private data accompanies failed auth. ADMIN_STATE replies:
 
 ```text
 ADMIN_BEGIN phase host_player_id round_number
@@ -95,4 +101,4 @@ Credentials default to Admin123 only when no verifier file exists. Server writes
 
 ## HTTP client distribution
 
-`ek_server [game_port=8765] [http_port=game_port+1; 0 disables] [credentials_path]` binds the game and enabled HTTP service to all IPv4 interfaces. GET/HEAD `/` serves a download landing page; GET/HEAD `/client.zip` serves a valid ZIP containing only `main.py`, `i18n.py`, `presentation.py`, `start_client.bat` and client README. Python 3.10+ with Tkinter is required. Other paths, including traversal, administrator code and credentials, return 404. No directory listing or general file endpoint exists. Download files are read from an explicit three-file client allowlist, with generated launcher/instructions; neither the admin program nor verifier is included.
+`ek_server [game_port=8765] [http_port=game_port+1; 0 disables] [credentials_path]` binds the game and enabled HTTP service to all IPv4 interfaces. GET/HEAD `/` serves a download landing page; GET/HEAD `/client.exe` serves the PyInstaller single-file Windows client built with `cmake --build build --target package_client`. The legacy `/client.zip` endpoint remains available. Other paths, including traversal, administrator code and credentials, return 404. No directory listing or general file endpoint exists. The executable is served only from the generated client distribution path; neither the admin program nor verifier is included.

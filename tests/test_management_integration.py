@@ -424,6 +424,7 @@ class ManagementIntegrationTests(unittest.TestCase):
                 self.assertEqual(full["deck"], deck)
                 self.assertEqual(full["hands"][2], states[2].hand)
                 self.assert_private_ids_unique(full)
+
                 self.assert_hidden_cards(peers, states, full)
 
         states, future = self.provision(admin, peers, 0, "SEE_FUTURE")
@@ -461,6 +462,49 @@ class ManagementIntegrationTests(unittest.TestCase):
                                            ("ADMIN_HOST", [99], "INVALID_PLAYER")):
             admin.send(command, *arguments)
             self.assertEqual(admin.line(), ("ADMIN_ERROR", [error]))
+
+    def test_hidden_ai_is_admin_configured_and_joins_as_regular_ai(self):
+        server, peers = self.lobby(2)
+        peers[0].send("ADMIN_AI", 1)
+        self.assertEqual(peers[0].wait_for("EVENT"), ["ERROR", "GAME_NOT_STARTED"])
+        admin = self.admin(server)
+        admin.send("ADMIN_AI", 1)
+        self.assertEqual(admin.line(), ("ADMIN_OK", ["HIDDEN_AI_SET"]))
+        for peer in peers:
+            peer.sync()
+            self.assertEqual(peer.options, ("0", "0"))
+        states = self.start(peers)
+        self.assertEqual(states[0].connected, 3)
+        self.assertEqual(set(states[0].players), {0, 1, 2})
+        self.assertEqual(states[0].players[2][0], "AI 1")
+        self.assertNotIn("HIDDEN", repr(states[0].players))
+
+        states = self.command(peers, 0, "DRAW")
+        if states[0].phase == "KITTEN":
+            states = self.command(peers, 0, "DEFUSE", 0)
+        states = self.command(peers, 1, "DRAW")
+        if states[0].phase == "KITTEN":
+            states = self.command(peers, 1, "DEFUSE", 0)
+        self.assertTrue(states[0].active != 2 or
+                        (states[0].phase == "RESPONSE" and states[0].actor == 2))
+
+    def test_host_configured_regular_ai_and_public_count(self):
+        server, peers = self.lobby(2)
+        peers[0].send("SET_AI", 1)
+        for peer in peers:
+            peer.sync()
+            self.assertEqual(peer.options, ("0", "0", "1"))
+        states = self.start(peers)
+        self.assertEqual(states[0].connected, 3)
+        self.assertEqual(states[0].players[2][0], "AI 1")
+        states = self.command(peers, 0, "DRAW")
+        if states[0].phase == "KITTEN":
+            states = self.command(peers, 0, "DEFUSE", 0)
+        states = self.command(peers, 1, "DRAW")
+        if states[0].phase == "KITTEN":
+            states = self.command(peers, 1, "DEFUSE", 0)
+        self.assertTrue(states[0].active != 2 or
+                        (states[0].phase == "RESPONSE" and states[0].actor == 2))
 
     def test_admin_host_survives_lobby_reindex_game_and_restart(self):
         server, peers = self.lobby(4)
@@ -780,13 +824,29 @@ class ManagementIntegrationTests(unittest.TestCase):
         status, headers, landing = server.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("text/html", headers["Content-Type"])
-        self.assertIn(b'/client.zip', landing)
+        self.assertIn(b'/client.exe', landing)
         self.assertIn(str(server.port).encode("ascii"), landing)
-        self.assertIn(b"Python 3.10+", landing)
-        self.assertIn(b"Tkinter", landing)
+        self.assertIn(b"single-file", landing)
         status, head_headers, body = server.request("HEAD", "/")
         self.assertEqual((status, body), (200, b""))
         self.assertEqual(int(head_headers["Content-Length"]), len(landing))
+        executable_dir = ROOT / "client"
+        executable_dir.mkdir(parents=True, exist_ok=True)
+        executable = executable_dir / "ExplodingKittens.exe"
+        payload = b"MZ-test-client-binary"
+        executable.write_bytes(payload)
+        try:
+            status, exe_headers, data = server.request("GET", "/client.exe")
+            self.assertEqual((status, data), (200, payload))
+            self.assertEqual(exe_headers["Content-Type"], "application/vnd.microsoft.portable-executable")
+            self.assertIn('filename="ExplodingKittens.exe"', exe_headers["Content-Disposition"])
+            status, exe_head, data = server.request("HEAD", "/client.exe")
+            self.assertEqual((status, data), (200, b""))
+            self.assertEqual(int(exe_head["Content-Length"]), len(payload))
+        finally:
+            executable.unlink(missing_ok=True)
+            if not any(executable_dir.iterdir()):
+                executable_dir.rmdir()
         status, headers, archive = server.request("GET", "/client.zip")
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "application/zip")

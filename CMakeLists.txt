@@ -39,6 +39,40 @@ add_custom_target(ek_client_files ALL
   VERBATIM)
 add_dependencies(ek_server ek_client_files)
 
+# Build the distributable GUI as one Windows executable with PyInstaller -F.
+# Kept as an explicit target so native server/game builds do not require Python.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c "import PyInstaller"
+    RESULT_VARIABLE EK_PYINSTALLER_AVAILABLE
+    OUTPUT_QUIET ERROR_QUIET)
+  if(EK_PYINSTALLER_AVAILABLE EQUAL 0)
+    add_custom_target(package_client
+      COMMAND python -c "import tkinter; tkinter.Tcl()"
+      COMMAND python -m PyInstaller -F --noconfirm --clean --windowed
+        --name ExplodingKittens
+        --distpath "${CMAKE_CURRENT_SOURCE_DIR}/client"
+        --workpath "${CMAKE_CURRENT_BINARY_DIR}/pyinstaller"
+        --specpath "${CMAKE_CURRENT_BINARY_DIR}/pyinstaller"
+        "${CMAKE_CURRENT_SOURCE_DIR}/client/main.py"
+      BYPRODUCTS "${CMAKE_CURRENT_SOURCE_DIR}/client/ExplodingKittens.exe"
+      COMMENT "Packaging the standalone Windows client"
+      VERBATIM)
+  else()
+    add_custom_target(package_client
+      COMMAND "${CMAKE_COMMAND}" -E echo
+        "PyInstaller is required: install it with Python using 'python -m pip install pyinstaller'"
+      COMMAND "${CMAKE_COMMAND}" -E false
+      VERBATIM)
+  endif()
+else()
+  add_custom_target(package_client
+    COMMAND "${CMAKE_COMMAND}" -E echo "Python 3 is required to package the client."
+    COMMAND "${CMAKE_COMMAND}" -E false
+    VERBATIM)
+endif()
+
 enable_testing()
 add_executable(ek_game_tests tests/game_tests.cpp)
 target_link_libraries(ek_game_tests PRIVATE ek_engine)

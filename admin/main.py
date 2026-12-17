@@ -28,10 +28,12 @@ SUCCESS_TEXT = {
     "HOST_CHANGED": "房主已修改。", "CARD_ADDED": "已向目标玩家新增所选牌；炸弹猫按正常规则处理。",
     "KITTEN_INJECTED": "已结束当前一回合，并向目标玩家注入新建的炸弹猫。",
     "PASSWORD_CHANGED": "管理密码已修改；本窗口继续登录，其他管理会话已失效。",
+    "HIDDEN_AI_SET": "下一局隐藏 AI 数量已更新。",
 }
 SUCCESS_COMMANDS = {
     "HOST_CHANGED": "ADMIN_HOST", "CARD_ADDED": "ADMIN_ADD",
     "KITTEN_INJECTED": "ADMIN_BOMB", "PASSWORD_CHANGED": "ADMIN_PASSWORD",
+    "HIDDEN_AI_SET": "ADMIN_AI",
 }
 ERROR_TEXT = {
     "AUTH_FAILED": "管理密码错误。", "AUTH_EXPIRED": "管理登录已失效，请使用新密码重新登录。",
@@ -40,6 +42,8 @@ ERROR_TEXT = {
     "PLAYER_OFFLINE": "目标玩家未在线。", "INVALID_CARD_TYPE": "牌类型无效。",
     "INVALID_COMMAND_ARGUMENT": "管理命令参数无效。", "UNKNOWN_COMMAND": "服务器不支持该管理命令。",
     "ADMIN_ACTION_REQUIRES_TURN": "此操作需要等待普通玩家回合。", "GAME_OVER": "本局游戏已结束。",
+    "PLAYER_COUNT_MUST_BE_2_TO_5": "玩家与 AI 总数必须在 2 至 5 之间。",
+    "OPTIONS_LOCKED_DURING_GAME": "游戏进行中，无法更改下一局设置。",
 }
 Card = tuple[int, str]
 Event = tuple[str, list[str]]
@@ -218,7 +222,8 @@ class Connection:
                     self.sock = None
 
     def send(self, command: str, *arguments: object) -> None:
-        if command not in {"ADMIN_STATE", "ADMIN_HOST", "ADMIN_ADD", "ADMIN_BOMB", "ADMIN_PASSWORD"}:
+        if command not in {"ADMIN_STATE", "ADMIN_HOST", "ADMIN_ADD", "ADMIN_BOMB",
+                           "ADMIN_PASSWORD", "ADMIN_AI"}:
             raise ValueError("Invalid administrator command")
         fields = [command, *(str(argument) for argument in arguments)]
         if not all(_safe_field(value) for value in fields):
@@ -329,6 +334,7 @@ class App(tk.Tk):
         self.new_password = tk.StringVar()
         self.confirm_password = tk.StringVar()
         self.card_choice = tk.StringVar(value=next(iter(CARD_NAMES.values())))
+        self.hidden_ai_count = tk.IntVar(value=0)
         self.status = tk.StringVar(value="输入服务器地址与管理密码后登录。")
         self.summary = tk.StringVar(value="尚未登录")
         self._build()
@@ -413,6 +419,14 @@ class App(tk.Tk):
         self.bomb_button = ttk.Button(actions, text="结束当前一回合，并向所选玩家注入炸弹猫",
                                       command=self._inject_kitten)
         self.bomb_button.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(7, 0))
+        ttk.Label(actions, text="管理员模式：隐藏 AI 在房间中显示为普通 AI").grid(
+            row=3, column=0, sticky="w", pady=(8, 0))
+        self.hidden_ai_selector = ttk.Spinbox(actions, from_=0, to=3, width=4,
+                                               textvariable=self.hidden_ai_count)
+        self.hidden_ai_selector.grid(row=3, column=1, sticky="w", pady=(8, 0))
+        self.hidden_ai_button = ttk.Button(actions, text="设置下一局隐藏 AI 数量",
+                                           command=self._set_hidden_ai)
+        self.hidden_ai_button.grid(row=3, column=2, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(actions, text="新增牌 / 注入炸弹猫均创建新牌，不从牌堆取牌；注入后由服务器正常处理拆除或出局。",
                   wraplength=740).grid(row=2, column=0, columnspan=4, sticky="w", pady=(5, 0))
         change = ttk.LabelFrame(self, text="修改管理密码（8–128 个 UTF-8 字节；中文通常占 3 字节）", padding=8)
@@ -483,6 +497,9 @@ class App(tk.Tk):
         for widget in (self.new_password_entry, self.confirm_password_entry):
             widget.state(["!disabled"] if ready else ["disabled"])
         self.card_selector.configure(state="readonly" if ready else "disabled")
+        self.hidden_ai_selector.configure(state="normal" if ready else "disabled")
+        self.hidden_ai_button.configure(state="normal" if ready and self.state.phase in
+                                        {"LOBBY", "GAME_OVER"} else "disabled")
 
     def _send_mutation(self, command: str, *arguments: object) -> None:
         if not self.authenticated or self._pending is not None:
@@ -512,6 +529,17 @@ class App(tk.Tk):
         player = self._selected_player()
         if player is not None and player.alive:
             self._send_mutation("ADMIN_BOMB", player.player_id)
+
+    def _set_hidden_ai(self) -> None:
+        try:
+            count = int(self.hidden_ai_count.get())
+        except (ValueError, tk.TclError):
+            self.status.set("隐藏 AI 数量必须为 0 到 3。")
+            return
+        if not 0 <= count <= 3:
+            self.status.set("隐藏 AI 数量必须为 0 到 3。")
+            return
+        self._send_mutation("ADMIN_AI", count)
 
     def _change_password(self) -> None:
         if not self.authenticated or self._pending is not None:
@@ -567,7 +595,12 @@ class App(tk.Tk):
             if len(fields) != 1:
                 raise ProtocolError()
             detail = ERROR_TEXT.get(fields[0], "服务器拒绝了该操作。")
-            self._logout(detail + " 已退出登录。")
+            if not self.authenticated or fields[0] in {"AUTH_FAILED", "AUTH_EXPIRED"}:
+                self._logout(detail + " 已退出登录。")
+            else:
+                self._pending = None
+                self._pending_deadline = None
+                self.status.set(detail)
         elif command == "ADMIN_OK":
             if len(fields) != 1:
                 raise ProtocolError()

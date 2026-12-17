@@ -53,6 +53,7 @@ class State:
     next_fast_mode: bool = False
     free_attack_mode: bool = False
     next_free_attack_mode: bool = False
+    next_ai_players: int = 0
     prompt_player: int = -1
     requested_card: str | None = None
     online_players: list[int] | None = None

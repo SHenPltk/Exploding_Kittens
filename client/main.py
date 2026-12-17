@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import queue
+import json
 import socket
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import messagebox, ttk
 
 try:
@@ -111,6 +113,7 @@ class App(tk.Tk):
         self._last_response: tuple | None = None
         self._join_error = False
         self.language_name = tk.StringVar(value="简体中文")
+        self.dark_mode = tk.BooleanVar(value=self._load_dark_mode())
         self.host = tk.StringVar(value="127.0.0.1")
         self.port = tk.IntVar(value=8765)
         self.name = tk.StringVar(value="")
@@ -129,6 +132,7 @@ class App(tk.Tk):
         self.style.map("NewCard.TCheckbutton", background=[("active", "#FFE28A")])
         self._build_language_bar()
         self._build_login()
+        self._apply_theme()
         self._change_language()
         self._poll_id = self.after(50, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -153,6 +157,76 @@ class App(tk.Tk):
         chooser.pack(side="right")
         self._bind_text(ttk.Label(toolbar), "language").pack(side="right", padx=8)
         chooser.bind("<<ComboboxSelected>>", self._change_language)
+        self._bind_text(ttk.Checkbutton(toolbar, variable=self.dark_mode,
+                                        command=self._toggle_theme), "dark_theme").pack(side="right", padx=12)
+
+    @staticmethod
+    def _load_dark_mode() -> bool:
+        try:
+            preferences = json.loads((Path.home() / ".exploding_kittens.json").read_text(encoding="utf-8"))
+            return bool(preferences.get("dark_theme", False))
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _toggle_theme(self) -> None:
+        self._apply_theme()
+        try:
+            (Path.home() / ".exploding_kittens.json").write_text(
+                json.dumps({"dark_theme": self.dark_mode.get()}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _apply_theme(self) -> None:
+        dark = self.dark_mode.get()
+        bg, panel, fg = ("#17191f", "#22252d", "#eceff4") if dark else ("#f0f0f0", "#f0f0f0", "#171717")
+        field, muted, select = ("#2c303a", "#b4bac6", "#3d4658") if dark else ("#ffffff", "#555555", "#cfe3ff")
+        self.configure(background=bg)
+        self.style.theme_use("clam")
+        self.style.configure(".", background=bg, foreground=fg)
+        self.style.configure("TFrame", background=bg)
+        self.style.configure("TLabel", background=bg, foreground=fg)
+        self.style.configure("TLabelframe", background=bg, foreground=fg)
+        self.style.configure("TLabelframe.Label", background=bg, foreground=fg)
+        self.style.configure("TButton", background=panel, foreground=fg, bordercolor=muted)
+        self.style.map("TButton", background=[("active", select), ("disabled", bg)],
+                       foreground=[("disabled", muted)])
+        self.style.configure("TCheckbutton", background=bg, foreground=fg)
+        self.style.map("TCheckbutton", background=[("active", bg)], foreground=[("disabled", muted)])
+        self.style.configure("TEntry", fieldbackground=field, foreground=fg, insertcolor=fg)
+        self.style.configure("TCombobox", fieldbackground=field, background=panel, foreground=fg,
+                             arrowcolor=fg)
+        self.style.map("TCombobox", fieldbackground=[("readonly", field)],
+                       foreground=[("readonly", fg)])
+        self.style.configure("Vertical.TScrollbar", background=panel, troughcolor=bg, arrowcolor=fg)
+        self.style.configure("NewCard.TCheckbutton", background=("#51431f" if dark else "#FFF0B3"),
+                             foreground=("#ffe6a3" if dark else "#754700"))
+        self.style.map("NewCard.TCheckbutton", background=[("active", "#665322" if dark else "#FFE28A")])
+        for widget in self.winfo_children():
+            self._theme_widget(widget, bg, panel, fg, field, muted, select)
+
+    @classmethod
+    def _theme_widget(cls, widget, bg, panel, fg, field, muted, select) -> None:
+        try:
+            if isinstance(widget, tk.Toplevel):
+                widget.configure(background=bg)
+            elif isinstance(widget, tk.Listbox):
+                widget.configure(background=field, foreground=fg, selectbackground=select,
+                                 selectforeground=fg)
+            elif isinstance(widget, (tk.Entry, tk.Spinbox)):
+                widget.configure(background=field, foreground=fg, insertbackground=fg,
+                                 selectbackground=select, selectforeground=fg)
+            elif isinstance(widget, tk.Button):
+                widget.configure(background=panel, foreground=fg, activebackground=select,
+                                 activeforeground=fg)
+            elif isinstance(widget, tk.Canvas):
+                widget.configure(background=panel, highlightbackground=panel)
+            elif isinstance(widget, tk.Text):
+                widget.configure(background=field, foreground=fg, insertbackground=fg,
+                                 selectbackground=select, selectforeground=fg)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            cls._theme_widget(child, bg, panel, fg, field, muted, select)
 
     def _build_login(self) -> None:
         self.login = ttk.Frame(self, padding=24)
@@ -213,6 +287,7 @@ class App(tk.Tk):
                    ("pass", lambda: self.connection.send("PASS")),
                    ("nope", self._play_nope), ("kick", self._kick_player),
                    ("start", lambda: self.connection.send("START")),
+                   ("cycle_ai", self._cycle_ai_count),
                    ("restart", self._restart))
         for key, command in buttons:
             button = self._bind_text(ttk.Button(self.controls, command=command, width=1), key)
@@ -220,6 +295,8 @@ class App(tk.Tk):
             setattr(self, key + "_button", button)
         self.options_area = ttk.Frame(self.game)
         self.options_area.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self.ai_count_info = ttk.Label(self.options_area)
+        self.ai_count_info.pack(anchor="w")
         self.fast_button = self._bind_text(ttk.Checkbutton(self.options_area, variable=self.fast_mode,
                                                          command=self._set_fast_mode), "fast_option")
         self.fast_button.pack(anchor="w")
@@ -306,6 +383,8 @@ class App(tk.Tk):
                 widget.configure(text=self.tr(key))
                 live_bindings.append((widget, key))
         self._bindings = live_bindings
+        if hasattr(self, "dark_mode"):
+            self._apply_theme()
         if hasattr(self, "game"):
             self._render()
             self._render_log()
@@ -378,6 +457,7 @@ class App(tk.Tk):
             target = self._incoming if self._incoming is not None else self.state
             target.next_fast_mode = parts[0] == "1"
             target.next_free_attack_mode = len(parts) > 1 and parts[1] == "1"
+            target.next_ai_players = int(parts[2]) if len(parts) > 2 else 0
             if self._incoming is None:
                 self._render()
         elif kind == "DECK" and self._incoming is not None:
@@ -552,7 +632,10 @@ class App(tk.Tk):
         enabled = {
             "draw": is_turn, "play": is_turn and can_play, "combo": is_turn and can_combo,
             "pass": can_respond, "nope": can_respond and any(kind == "NOPE" for _, kind in self.state.hand),
-            "start": connected and self.player_id == self.state.host_player and self.state.phase == "LOBBY" and len(self.state.players) >= 2,
+            "start": connected and self.player_id == self.state.host_player and self.state.phase == "LOBBY"
+                     and len(self.state.players) + self.state.next_ai_players >= 2,
+            "cycle_ai": connected and self.player_id == self.state.host_player
+                        and self.state.phase in {"LOBBY", "GAME_OVER"},
             "kick": connected and self.player_id == self.state.host_player and any(
                 pid != self.player_id for pid in self._online_players()),
             "restart": connected and self.player_id == self.state.host_player and self.state.phase == "GAME_OVER"
@@ -560,6 +643,8 @@ class App(tk.Tk):
         }
         for key, allowed in enabled.items():
             getattr(self, key + "_button").configure(state="normal" if allowed else "disabled")
+        self.ai_count_info.configure(
+            text=self.tr("ai_count", count=self.state.next_ai_players))
         count = self.state.connected_count if self.state.connected_count is not None else len(self.state.players)
         can_configure = (connected and self.player_id == self.state.host_player
                          and self.state.phase in {"LOBBY", "GAME_OVER"} and count <= 3)
@@ -667,6 +752,7 @@ class App(tk.Tk):
 
     def _choose_position(self, required: bool = False) -> int | None:
         dialog = tk.Toplevel(self)
+        self._apply_theme()
         if required:
             self._prompt_dialog = dialog
         dialog.title(self.tr("defuse_title"))
@@ -720,6 +806,16 @@ class App(tk.Tk):
             self.connection.send("SET_FREE_ATTACK", int(self.free_attack_mode.get()))
         self.free_attack_mode.set(self.state.next_free_attack_mode)
 
+    def _cycle_ai_count(self) -> None:
+        if self.player_id != self.state.host_player or self.state.phase not in {"LOBBY", "GAME_OVER"}:
+            return
+        humans = self.state.connected_count or len(self.state.players)
+        maximum = min(3, max(0, 5 - humans))
+        value = self.state.next_ai_players + 1
+        if value > maximum:
+            value = 0
+        self.connection.send("SET_AI", value)
+
     def _online_players(self):
         return self.state.online_players if self.state.online_players is not None else list(self.state.players)
 
@@ -747,6 +843,7 @@ class App(tk.Tk):
             messagebox.showinfo(self.tr("selection"), self.tr("no_target"), parent=self)
             return None
         dialog = tk.Toplevel(self)
+        self._apply_theme()
         if required:
             self._prompt_dialog = dialog
         dialog.title(self.tr(title_key))

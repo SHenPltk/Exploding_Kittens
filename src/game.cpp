@@ -323,6 +323,34 @@ ActionResult Game::adminEndTurnWithKitten(int target) {
   return encounterKitten(target, Card{nextCardId_++, CardType::ExplodingKitten}, false);
 }
 
+ActionResult Game::adminShuffleForSafeDraw(int player) {
+  if (!isAlive(player) || phase_ == Phase::Lobby || phase_ == Phase::GameOver)
+    return reject("INVALID_PLAYER");
+  if (drawPile_.empty()) return accept("DRAW_PILE_EMPTY");
+  auto shuffled = drawPile_;
+  std::mt19937 candidate;
+  for (std::uint32_t seed = 0; seed < 4096; ++seed) {
+    candidate.seed(seed);
+    shuffled = drawPile_;
+    std::shuffle(shuffled.begin(), shuffled.end(), candidate);
+    if (shuffled.back().type != CardType::ExplodingKitten) {
+      drawPile_ = std::move(shuffled);
+      rng_ = candidate;
+      return accept("DRAW_PILE_SHUFFLED");
+    }
+  }
+  adminMoveSafeCardToTop();
+  return accept("DRAW_PILE_SHUFFLED");
+}
+
+bool Game::adminMoveSafeCardToTop() {
+  const auto safe = std::find_if(drawPile_.begin(), drawPile_.end(),
+      [](const Card& card) { return card.type != CardType::ExplodingKitten; });
+  if (safe == drawPile_.end() || drawPile_.empty()) return false;
+  std::iter_swap(safe, drawPile_.end() - 1);
+  return true;
+}
+
 void Game::finishOneTurn() {
   --turnsRemaining_;
   if (turnsRemaining_ > 0) return;

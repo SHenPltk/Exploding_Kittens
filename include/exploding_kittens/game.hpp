@@ -51,6 +51,9 @@ class Game {
   ActionResult adminAddCard(int player, CardType type);
   // Consume one active turn before injecting a Kitten at the chosen alive player.
   ActionResult adminEndTurnWithKitten(int target);
+  // Hidden-AI-only operations; the network layer must keep these behind admin authorization.
+  ActionResult adminShuffleForSafeDraw(int player);
+  bool adminMoveSafeCardToTop();
 
   Phase phase() const { return phase_; }
   bool fastMode() const { return fastMode_; }

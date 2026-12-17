@@ -111,18 +111,18 @@ std::string makeZip(const std::vector<std::pair<std::string, std::string>>& file
 bool loadArchive(const std::filesystem::path& directory, const std::filesystem::path& credentials,
                  int gamePort, std::string& archive) {
   std::error_code ec;
-  const auto base = std::filesystem::canonical(directory, ec);
+  const auto base = directory.lexically_normal();
+  auto auth = credentials;
+  if (!auth.is_absolute()) auth = std::filesystem::absolute(auth, ec);
   if (ec) return false;
-  const auto auth = std::filesystem::weakly_canonical(credentials, ec);
-  if (ec) return false;
+  auth = auth.lexically_normal();
   std::vector<std::pair<std::string, std::string>> files;
   for (const char* name : {"main.py", "i18n.py", "presentation.py"}) {
     const auto source = base / name;
     const auto status = std::filesystem::symlink_status(source, ec);
     if (ec || !std::filesystem::is_regular_file(status)) return false;
-    const auto path = std::filesystem::canonical(source, ec);
-    if (ec || path.parent_path() != base || path == auth ||
-        std::filesystem::equivalent(path, auth, ec) || ec) return false;
+    const auto path = source.lexically_normal();
+    if (path.parent_path() != base || path == auth) return false;
     const auto size = std::filesystem::file_size(path, ec);
     if (ec || size == 0 || size > 4 * 1024 * 1024) return false;
     std::ifstream file(path, std::ios::binary);
@@ -146,6 +146,34 @@ bool loadArchive(const std::filesystem::path& directory, const std::filesystem::
       "Allow the game TCP port through the server firewall on your trusted LAN.\r\n");
   archive = makeZip(files);
   return true;
+}
+
+bool loadExecutable(const std::vector<std::filesystem::path>& directories,
+                   const std::filesystem::path& credentials, std::string& executable) {
+  std::error_code ec;
+  auto auth = credentials;
+  if (!auth.is_absolute()) auth = std::filesystem::absolute(auth, ec);
+  if (ec) return false;
+  auth = auth.lexically_normal();
+  for (const auto& directory : directories) {
+    const auto base = directory.lexically_normal();
+    for (const auto& relative : {std::filesystem::path("ExplodingKittens.exe")}) {
+      const auto candidate = base / relative;
+      ec.clear();
+      const auto status = std::filesystem::symlink_status(candidate, ec);
+      if (ec || !std::filesystem::is_regular_file(status)) continue;
+      const auto path = candidate;
+      if (path.lexically_normal() == auth) continue;
+      const auto size = std::filesystem::file_size(path, ec);
+      if (ec || size == 0 || size > 256ULL * 1024 * 1024) continue;
+      std::ifstream file(path, std::ios::binary);
+      if (!file) continue;
+      executable.assign(static_cast<std::size_t>(size), '\0');
+      if (file.read(executable.data(), static_cast<std::streamsize>(size))) return true;
+      executable.clear();
+    }
+  }
+  return false;
 }
 
 void response(DownloadSocket socket, int status, const std::string& reason,
@@ -198,14 +226,19 @@ void serveRequest(DownloadSocket socket, const std::vector<std::filesystem::path
   if (path == "/") {
     const std::string page =
         "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>Exploding Kittens LAN client</title>"
-        "<body><h1>Exploding Kittens / 爆炸猫</h1><p><a href=\"/client.zip\">Download client / 下载客户端 ZIP</a></p>"
-        "<p>Requires Python 3.10+ with Tkinter (Tk); Python is not included. Extract all files, then run "
-        "start_client.bat on Windows or <code>python3 main.py</code> elsewhere.</p>"
-        "<p>需要 Python 3.10 或更新版本及 Tkinter（压缩包不含 Python）。解压全部文件，Windows 双击 "
-        "start_client.bat，其他系统运行 python3 main.py。</p><p>Connect to this server's LAN IPv4 address, game TCP port " +
+        "<body><h1>Exploding Kittens / 爆炸猫</h1><p><a href=\"/client.exe\">Download Windows client / 下载 Windows 客户端</a></p>"
+        "<p>Download and run the single-file Windows client; no separate Python installation is needed.</p>"
+        "<p>下载并运行单文件 Windows 客户端，无需单独安装 Python。</p><p>Connect to this server's LAN IPv4 address, game TCP port " +
         std::to_string(gamePort) + ". 输入本服务器局域网 IPv4 地址，游戏 TCP 端口 " +
         std::to_string(gamePort) + "。Allow this game port through the server's LAN firewall.</p></body></html>";
     response(socket, 200, "OK", "text/html; charset=utf-8", page, head);
+  } else if (path == "/client.exe") {
+    std::string executable;
+    if (loadExecutable(directories, credentials, executable))
+      response(socket, 200, "OK", "application/vnd.microsoft.portable-executable", executable, head,
+               "Content-Disposition: attachment; filename=\"ExplodingKittens.exe\"\r\n");
+    else response(socket, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                  "Client executable unavailable. Build it with the package_client target.\n", head);
   } else if (path == "/client.zip") {
     std::string archive;
     bool found = false;

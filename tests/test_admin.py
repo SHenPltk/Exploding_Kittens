@@ -156,6 +156,7 @@ class ConnectionTests(unittest.TestCase):
             ("ADMIN_HOST", (2,), b"ADMIN_HOST\t2\n"),
             ("ADMIN_ADD", (2, "DEFUSE"), b"ADMIN_ADD\t2\tDEFUSE\n"),
             ("ADMIN_BOMB", (2,), b"ADMIN_BOMB\t2\n"),
+            ("ADMIN_AI", (2,), b"ADMIN_AI\t2\n"),
             ("ADMIN_PASSWORD", ("新密码123",), "ADMIN_PASSWORD\t新密码123\n".encode("utf-8")),
         ):
             connection.sock.reset_mock()

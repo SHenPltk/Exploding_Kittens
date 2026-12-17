@@ -52,16 +52,24 @@ py -3 client\main.py
 
 ## 局域网下载客户端
 
-服务端同时提供 HTTP 下载页，默认游戏端口 **8765**、下载端口 **8766**。同一局域网设备在浏览器打开 `http://主机IPv4:8766/`，下载 `client.zip`，解压后运行 `start_client.bat`。客户端包包含 Python 源码和启动脚本，需要 Windows 上安装 **Python 3.10+（含 Tkinter）**，无需额外 Python 包。下载内容不包含管理员程序、管理员密码文件或服务端源码。
+服务端提供 HTTP 下载页，默认游戏端口 **8765**、下载端口 **8766**。构建一次 Windows 单文件客户端后，同一局域网设备打开 `http://主机IPv4:8766/` 下载 `ExplodingKittens.exe`；玩家无需安装 Python。打包环境需安装含 Tcl/Tk 的 Python 3 和 PyInstaller：
 
 ```powershell
+# 首次安装打包依赖
+python -m pip install pyinstaller
+cmake --build build --target package_client
+
 # 自定义游戏端口、下载端口和管理员密码文件路径
 .\build\ek_server.exe 8765 8766 .\server_admin.auth
 # 下载服务可用 0 关闭
 .\build\ek_server.exe 8765 0
 ```
 
-放行 Windows 私有网络的 TCP 8765 / 8766。分发服务仅开放首页和 `/client.zip`，不会提供通用目录浏览；请不要将游戏和管理端口暴露到公网。游戏及管理协议面向可信局域网，目前不提供 TLS 传输加密。
+分发服务仅开放首页、`/client.exe` 和兼容用的 `/client.zip`，不会提供通用目录浏览；请不要将游戏和管理端口暴露到公网。游戏及管理协议面向可信局域网，目前不提供 TLS 传输加密。
+
+## AI 玩家
+
+房主可在大厅/结算界面循环设置下一局普通 AI 数量（0–3），所有 AI 作为普通玩家席位参与，采取基于自身手牌、公开牌局状态和剩余炸弹比例的规则策略。房间仍限制为最多 5 个席位，AI 规则和管理命令均由服务器执行。
 
 ## 管理员程序
 

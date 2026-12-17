@@ -21,6 +21,9 @@ CARD_NAMES = {
 TEXT = {
     "title": ("炸弹猫 · 局域网联机", "Exploding Kittens LAN"),
     "language": ("语言", "Language"),
+    "dark_theme": ("深色主题", "Dark theme"),
+    "cycle_ai": ("调整普通 AI", "Set regular AI count"),
+    "ai_count": ("下一局普通 AI 数量：{count}", "Regular AI players next game: {count}"),
     "host": ("主机 IP", "Host IP"),
     "port": ("端口", "Port"),
     "name": ("昵称", "Name"),
